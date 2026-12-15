@@ -150,6 +150,45 @@ impl<'cx, 'xml> Deserializer<'cx, 'xml> {
     pub fn attribute_id(&self, attr: &Attribute<'xml>) -> Result<Id<'xml>, Error> {
         self.context.attribute_id(attr)
     }
+
+    /// The prefix the current element is written with, if any.
+    pub fn element_prefix(&self) -> Option<&'xml str> {
+        self.parent.prefix
+    }
+
+    /// The input not read yet, starting inside the current element's content: right after its
+    /// start tag, or after the last child read.
+    ///
+    /// Returns `None` when the current element has no content to read (it is empty, `<a/>`, or
+    /// already done), or while one of its children is open. Use it with
+    /// [`Deserializer::skip_input`] to read part of the content without tokenizing it.
+    pub fn remaining_input(&self) -> Option<&'xml str> {
+        if self.done
+            || self.node.is_some()
+            || self.context.stack.len() != self.level
+            || self
+                .context
+                .records
+                .iter()
+                .any(|record| matches!(record, Node::Close { .. }))
+        {
+            return None;
+        }
+        Some(&self.context.input[self.context.position..])
+    }
+
+    /// Skips the first `bytes` bytes of [`Deserializer::remaining_input`] and goes on reading after
+    /// them.
+    ///
+    /// The skipped text must be whole content of the current element: complete child elements,
+    /// text, comments or processing instructions, not the current element's end tag. It is not
+    /// checked, and namespace declarations in it are not tracked.
+    pub fn skip_input(&mut self, bytes: usize) {
+        let start = self.context.position + bytes;
+        let end = self.context.input.len();
+        self.context.parser = Tokenizer::from_fragment(self.context.input, start..end);
+        self.context.position = start;
+    }
 }
 
 impl<'xml> Iterator for Deserializer<'_, 'xml> {
@@ -183,6 +222,9 @@ impl<'xml> Iterator for Deserializer<'_, 'xml> {
 }
 
 struct Context<'xml> {
+    input: &'xml str,
+    /// The byte offset in `input` just past the last token read.
+    position: usize,
     parser: Tokenizer<'xml>,
     stack: Vec<Level<'xml>>,
     records: VecDeque<Node<'xml>>,
@@ -192,6 +234,8 @@ struct Context<'xml> {
 impl<'xml> Context<'xml> {
     fn new(input: &'xml str) -> Self {
         Self {
+            input,
+            position: 0,
             parser: Tokenizer::from(input),
             stack: Vec::new(),
             records: VecDeque::new(),
@@ -260,7 +304,11 @@ impl<'xml> Iterator for Context<'xml> {
         }
 
         loop {
-            match self.parser.next()? {
+            let token = self.parser.next()?;
+            if let Ok(token) = &token {
+                self.position = token.span().end();
+            }
+            match token {
                 Ok(Token::ElementStart { prefix, local, .. }) => {
                     if self.stack.len() >= self.limits.max_levels {
                         return Some(Err(Error::Other(
